@@ -1078,6 +1078,80 @@ async function deleteTransaction(id) {
 // ========================================================
 // 売掛管理
 // ========================================================
+function setupDebtSearch(kind, dateLabel, render) {
+  const form = document.getElementById(kind + 'Search');
+  if (!form.elements.partner) {
+    form.innerHTML = `
+      <div class="debt-search-fields">
+        <label>取引先<select class="form-select" name="partner"></select></label>
+        <label>${dateLabel}の開始日<input class="form-input" type="date" name="start"></label>
+        <label>${dateLabel}の終了日<input class="form-input" type="date" name="end"></label>
+      </div>
+      <div class="debt-search-actions">
+        <button class="btn btn-outline btn-sm" type="button" data-month="0">今月</button>
+        <button class="btn btn-outline btn-sm" type="button" data-month="1">翌月</button>
+        <button class="btn btn-outline btn-sm" type="button" data-month="2">翌々月</button>
+        <button class="btn btn-primary btn-sm" type="submit">検索</button>
+        <button class="btn btn-outline btn-sm" type="button" name="clear">検索条件をクリア</button>
+      </div>`;
+    const { partner, start, end, clear } = form.elements;
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (start.value && end.value && start.value > end.value) {
+        end.setCustomValidity('終了日は開始日以降を指定してください。');
+        end.reportValidity();
+        return;
+      }
+      debtSearch[kind] = { partner: partner.value, start: start.value, end: end.value };
+      render();
+    };
+    form.oninput = () => end.setCustomValidity('');
+    for (const button of form.querySelectorAll('[data-month]')) {
+      button.onclick = () => {
+        const today = getJstToday();
+        const month = today.getMonth() + Number(button.dataset.month);
+        start.value = toDateKey(new Date(today.getFullYear(), month, 1));
+        end.value = toDateKey(new Date(today.getFullYear(), month + 1, 0));
+        end.setCustomValidity('');
+        form.requestSubmit();
+      };
+    }
+    clear.onclick = () => {
+      form.reset();
+      end.setCustomValidity('');
+      form.requestSubmit();
+    };
+  }
+  const select = form.elements.partner;
+  const previous = select.value;
+  select.innerHTML = '<option value="">全取引先</option>' + [...new Set(APP.partners.map(p => p.name))]
+    .map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+  select.value = previous;
+  if (select.selectedIndex < 0) select.value = '';
+  if (debtSearch[kind]?.partner && !APP.partners.some(p => p.name === debtSearch[kind].partner)) {
+    debtSearch[kind].partner = '';
+  }
+}
+
+const debtSearch = {};
+
+function searchDebtRows(kind, rows, settledStatus, amountLabel) {
+  const { partner, start, end } = debtSearch[kind] || {};
+  const results = rows.filter(row => {
+    if (partner && row.partner !== partner) return false;
+    if (!start && !end) return true;
+    const due = toDateKey(parseDate(row.dueDate));
+    return due && (!start || due >= start) && (!end || due <= end);
+  });
+  const total = results.reduce((sum, row) => {
+    if (row.status === settledStatus || row.status === '取消') return sum;
+    return sum + Math.max(0, Number(row.amount) - Number(row.paidAmount || 0));
+  }, 0);
+  document.getElementById(kind + 'SearchSummary').textContent =
+    `該当 ${results.length}件 ／ ${amountLabel}合計（未消込分） ${fmtMoney(total)}`;
+  return results;
+}
+
 let receivableFilter = 'all';
 
 async function loadReceivables() {
@@ -1085,6 +1159,7 @@ async function loadReceivables() {
   showLoading('receivablesList');
   const res = await gasApi('getReceivables');
   APP.receivables = res.data || [];
+  setupDebtSearch('receivable', '入金予定日', renderReceivables);
   renderReceivables();
   const total = APP.receivables
     .filter(r => r.status !== '回収済' && r.status !== '取消')
@@ -1108,6 +1183,7 @@ function renderReceivables() {
   if (receivableFilter === 'partial') data = data.filter(r => r.status === '一部入金');
   if (receivableFilter === 'paid') data = data.filter(r => r.status === '回収済');
 
+  data = searchDebtRows('receivable', data, '回収済', '入金予定額');
   const el = document.getElementById('receivablesList');
   if (data.length === 0) {
     el.innerHTML = '<div style="padding:32px;text-align:center;color:var(--text-muted)">該当する売掛はありません</div>';
@@ -1317,6 +1393,7 @@ async function loadPayables() {
   showLoading('payablesList');
   const res = await gasApi('getPayables');
   APP.payables = res.data || [];
+  setupDebtSearch('payable', '支払予定日', renderPayables);
   renderPayables();
   const total = APP.payables
     .filter(p => p.status !== '支払済' && p.status !== '取消')
@@ -1340,6 +1417,7 @@ function renderPayables() {
   if (payableFilter === 'partial') data = data.filter(p => p.status === '一部支払');
   if (payableFilter === 'paid') data = data.filter(p => p.status === '支払済');
 
+  data = searchDebtRows('payable', data, '支払済', '支払予定額');
   const el = document.getElementById('payablesList');
   if (data.length === 0) {
     el.innerHTML = '<div style="padding:32px;text-align:center;color:var(--text-muted)">該当する買掛はありません</div>';

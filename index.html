@@ -165,6 +165,8 @@
       <button class="badge badge-green" onclick="filterReceivables('partial')" id="rfPartial">一部入金</button>
       <button class="badge badge-gray" onclick="filterReceivables('paid')" id="rfPaid">回収済</button>
     </div>
+    <form id="receivableSearch" class="card m-4 debt-search" aria-label="入金予定日と取引先で検索"></form>
+    <p id="receivableSearchSummary" class="m-4" role="status"></p>
     <div id="receivablesList" class="card m-4"></div>
   </div>
 
@@ -187,6 +189,8 @@
       <button class="badge badge-green" onclick="filterPayables('partial')" id="pfPartial">一部支払</button>
       <button class="badge badge-gray" onclick="filterPayables('paid')" id="pfPaid">支払済</button>
     </div>
+    <form id="payableSearch" class="card m-4 debt-search" aria-label="支払予定日と取引先で検索"></form>
+    <p id="payableSearchSummary" class="m-4" role="status"></p>
     <div id="payablesList" class="card m-4"></div>
   </div>
 
