@@ -35,7 +35,7 @@ function report(db,p){
 function apply(database,p,{failAfter=0,expectedSnapshotHash=null}={}){
  validate(p);const digest=hash(p),db=new DatabaseSync(database,{timeout:5000,enableForeignKeyConstraints:true});
  try{
-  const schema=db.prepare('PRAGMA user_version').get().user_version;assert.ok([3,4].includes(schema));db.exec('BEGIN IMMEDIATE');
+  const schema=db.prepare('PRAGMA user_version').get().user_version;assert.ok([3,4,5].includes(schema));db.exec('BEGIN IMMEDIATE');
   const prior=db.prepare('SELECT value FROM settings WHERE key=?').get(KEY);
   if(prior){
    const complete=JSON.parse(prior.value);assert.equal(complete.payloadHash,digest,'Same migration case with changed source/content');

@@ -49,10 +49,12 @@
     return Object.fromEntries(accounts.map(a => [a.id, balanceAt(a, transactions, previousDay(month), mode, today)]));
   }
   function rows(transactions, accountIds, month, mode, today) {
+    const byId = new Map(transactions.map(t => [t.id, t]));
+    const parent = t => t.source === 'transfer_fee' ? byId.get(t.sourceId) || t : t;
     return transactions.filter(t => active(t) && accountIds.includes(t.account) && (mode !== 'actual' || hasActual(t)))
       .map(t => Object.assign({}, t, { cashDate: effectiveDate(t, today), cashAmount: hasActual(t) ? Number(t.actualAmount) : Number(t.plannedAmount), overdue: isOverdue(t,today), balanceAmount: isOverdue(t,today) ? 0 : Number(hasActual(t) ? t.actualAmount : t.plannedAmount) }))
       .filter(t => t.cashDate && t.cashDate.slice(0, 7) === month)
-      .sort((a, b) => a.cashDate.localeCompare(b.cashDate) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || a.id.localeCompare(b.id));
+      .sort((a, b) => a.cashDate.localeCompare(b.cashDate) || String(parent(a).createdAt || '').localeCompare(String(parent(b).createdAt || '')) || parent(a).id.localeCompare(parent(b).id) || Number(a.source === 'transfer_fee') - Number(b.source === 'transfer_fee'));
   }
 
   function monthIndex(value) {

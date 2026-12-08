@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { COLUMNS } = require('./contract.cjs');
 const numeric = new Set(['plannedAmount', 'actualAmount', 'amount', 'paidAmount', 'balance', 'sort', 'day', 'active']);
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 function openStore(filename, { readOnly = false } = {}) {
   if (!readOnly && filename !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(filename)), { recursive: true, mode: 0o700 });
@@ -16,6 +16,7 @@ function openStore(filename, { readOnly = false } = {}) {
     migrate(db);
     require('./schedule-schema.cjs').migrateSchedules(db);
     require('./correction-schema.cjs').migrateCorrections(db);
+    require('./transfer-fees.cjs').migrateTransferFees(db);
     if (filename !== ':memory:') fs.chmodSync(filename, 0o600);
   }
   } catch (error) { db.close(); throw error; }

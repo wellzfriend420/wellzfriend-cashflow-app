@@ -21,9 +21,13 @@ function inspectSnapshot(file, {allowPreviousSchema=false} = {}) {
     if (db.prepare('PRAGMA integrity_check').all().some(row => row.integrity_check !== 'ok')) throw new Error('INTEGRITY_FAILED');
     if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('FOREIGN_KEY_FAILED');
     const schemaVersion = db.prepare('PRAGMA user_version').get().user_version;
-    if (schemaVersion !== SCHEMA_VERSION && !(allowPreviousSchema && [1,2,3].includes(schemaVersion))) throw new Error('SCHEMA_MISMATCH');
+    if (schemaVersion !== SCHEMA_VERSION && !(allowPreviousSchema && [1,2,3,4].includes(schemaVersion))) throw new Error('SCHEMA_MISMATCH');
     const counts = Object.fromEntries(Object.keys(COLUMNS).map(table => [table, db.prepare(`SELECT count(*) n FROM "${table}"`).get().n]));
     if(schemaVersion>=3){for(const table of require('./schedule-schema.cjs').tables) counts[table]=db.prepare('SELECT count(*) n FROM '+table).get().n; require('./domain/schedules.cjs').checkIntegrity(db);}
+    if(schemaVersion>=5){
+      require('./transfer-fees.cjs').checkTransferFeeIntegrity(db);
+      for(const table of ['transfer_fee_details','transfer_confirm_requests']) counts[table]=db.prepare('SELECT count(*) n FROM '+table).get().n;
+    }
     if(schemaVersion>=4){for(const table of require('./correction-schema.cjs').tables) counts[table]=db.prepare('SELECT count(*) n FROM '+table).get().n;require('./correction-schema.cjs').checkIntegrity(db);}
     const totals = {};
     for (const [table, source] of [['receivables','receivable'],['payables','payable']]) {

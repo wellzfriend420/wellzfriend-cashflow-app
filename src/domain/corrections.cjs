@@ -4,6 +4,7 @@ const actions=new Set(['correctActual','cancelActual','reopenActual']);
 const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 module.exports=function(repo,{today,syncDebtSchedule}){
  const db=repo.db,table='cashflow_transactions';
+ const fees=require('../transfer-fees.cjs').transferFeeService(repo);
  const hasTables=()=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='transaction_origins'").get();
  const origin=id=>hasTables()?db.prepare('SELECT * FROM transaction_origins WHERE transactionId=?').get(id):null;
  const tracked=id=>!!origin(id);
@@ -34,7 +35,7 @@ module.exports=function(repo,{today,syncDebtSchedule}){
   if(!['manual','fixed_expense'].includes(t.source))throw Error('この実績の訂正は未対応です');
   return {};
  }
- const snapshot=t=>({transaction:t,...related(t)});
+ const snapshot=t=>({transaction:t,...related(t),transferFee:fees.get(t.id)});
  function canReopen(t,r,o){
   if(o?.kind==='migration')return false;
   if(r.debt)return true;
@@ -48,7 +49,7 @@ module.exports=function(repo,{today,syncDebtSchedule}){
   const r=related(t),o=origin(id);
   const history=hasTables()?db.prepare('SELECT * FROM transaction_revisions WHERE transactionId=? ORDER BY createdAt,requestId').all(id).map(x=>({...x,before:JSON.parse(x.beforeJson),after:JSON.parse(x.afterJson),beforeJson:undefined,afterJson:undefined})):[];
   return {transaction:t,origin:o?{...o,original:JSON.parse(o.originalJson),originalJson:undefined,plan:o.planJson?JSON.parse(o.planJson):null,planJson:undefined}:null,history,...r,
-   canReopen:canReopen(t,r,o),typeEditable:t.source==='manual',accounts:repo.all('accounts')};
+   transferFee:fees.get(t.id),canReopen:canReopen(t,r,o),typeEditable:t.source==='manual',accounts:repo.all('accounts')};
  }
  function list(){
   return {data:db.prepare(`SELECT r.requestId,r.transactionId,r.action,r.actorId,r.actorName,r.reason,r.createdAt,t.status,
@@ -60,7 +61,7 @@ module.exports=function(repo,{today,syncDebtSchedule}){
  function money(v){if(typeof v!=='number'||!Number.isSafeInteger(v)||v<0)throw Error('金額は0以上の整数円を入力してください');return v;}
  function text(v,max){if(typeof v!=='string'||v.length>max)throw Error('入力文字数を確認してください');return v;}
  function execute(b,actor){
-  const allowed=new Set(['action','id','requestId','expectedUpdatedAt','expectedParentVersion','reason','confirmed','acknowledgeBaseline','actualDate','actualAmount','actualPrincipal','actualInterest','account','type','partner','description','memo']);
+  const allowed=new Set(['action','id','requestId','expectedUpdatedAt','expectedParentVersion','reason','confirmed','acknowledgeBaseline','actualDate','actualAmount','actualPrincipal','actualInterest','account','type','partner','description','memo','method','feeAmount','acknowledgeFeeDuplicate']);
   if(!b||!actions.has(b.action)||Object.keys(b).some(k=>!allowed.has(k)))throw Error('訂正項目が不正です');
   if(!/^[A-Za-z0-9_-]{1,80}$/.test(b.requestId||''))throw Error('再送識別情報が必要です');
   if(!/^[A-Za-z0-9_-]{1,160}$/.test(b.id||''))throw Error('実績識別情報が不正です');
@@ -96,10 +97,14 @@ module.exports=function(repo,{today,syncDebtSchedule}){
      const plan=JSON.parse(o.planJson);for(const k of ['type','account','partner','description','plannedDate','plannedAmount','memo'])next[k]=plan[k];next.status='予定';
     }
    }
-   const affects=t.actualDate!==next.actualDate||t.actualAmount!==next.actualAmount||t.account!==next.account||t.type!==next.type||r.leg&&principal!==r.leg.actualPrincipal;
+   const affects=(b.feeAmount !== undefined && b.feeAmount !== fees.get(t.id).feeAmount)||t.actualDate!==next.actualDate||t.actualAmount!==next.actualAmount||t.account!==next.account||t.type!==next.type||r.leg&&principal!==r.leg.actualPrincipal;
    const basisWarning=affects&&[t,next].some(x=>x.actualDate&&(x.actualDate<=repo.find('accounts',x.account).balanceDate||r.master?.kind==='loan'&&x.actualDate<=r.master.principalBalanceDate));
    if(basisWarning&&b.acknowledgeBaseline!==true)throw Error('残高基準日以前の実績です。基準残高は自動変更されないことを確認してください');
+   const eligible = next.status === '確定' && next.type === '出金' && ['manual','payable_payment'].includes(next.source);
+   const fee = eligible ? fees.input(b, next.actualAmount, fees.get(t.id)) : {method:null,feeAmount:0};
+   if (!eligible && (b.method !== undefined || b.feeAmount !== undefined)) throw Error('この実績に振込手数料は設定できません');
    repo.save(table,next);
+   fees.sync(next,fee,b.acknowledgeFeeDuplicate);
    if(r.debt){
     const amount=Number(r.debt.paidAmount)-Number(t.actualAmount)+(next.actualAmount||0);
     if(amount<0||amount>r.debt.amount)throw Error('訂正後の決済済額が請求・支払総額を超えています');

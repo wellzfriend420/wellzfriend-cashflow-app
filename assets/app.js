@@ -813,6 +813,7 @@ function openTransactionDetail(id) {
   if (!t) return;
 
   const useActual = CashflowMath.hasActual(t);
+  if (t.source === 'transfer_fee') { ActualCorrections.open(t.sourceId); return; }
   if(useActual){ActualCorrections.open(id);return;}
   const plannedAmt = Number(t.plannedAmount) || 0;
   const actualAmt = Number(t.actualAmount) || 0;
@@ -956,6 +957,56 @@ function openTransactionForm(editId) {
   `);
 }
 
+function transferFeeFields(method = '', amount = 0) {
+  return `<div id="transferFeeFields">
+    <label class="form-label" for="transferMethod">支払方法</label>
+    <select class="form-select" id="transferMethod">
+      <option value="">未指定</option><option value="bank_transfer" ${method==='bank_transfer'?'selected':''}>銀行振込</option>
+      <option value="other" ${method==='other'?'selected':''}>その他</option>
+    </select>
+    <div id="transferFeeInput" hidden>
+      <label class="form-label" for="transferFeeAmount">振込手数料（円）</label>
+      <input class="form-input" id="transferFeeAmount" type="number" min="0" step="1" value="${Number(amount)}">
+      <p id="transferDebitTotal" role="status"></p>
+    </div>
+  </div>`;
+}
+
+function bindTransferFee(amount, type = null) {
+  const root = document.getElementById('transferFeeFields');
+  if (!root) return;
+  const method = document.getElementById('transferMethod');
+  const fee = document.getElementById('transferFeeAmount');
+  const update = () => {
+    root.hidden = type?.value === '入金';
+    document.getElementById('transferFeeInput').hidden = method.value !== 'bank_transfer';
+    const total = Number(amount.value) + Number(fee.value);
+    document.getElementById('transferDebitTotal').textContent =
+      '実際の口座出金合計：' + (Number.isSafeInteger(total) && total >= 0 ? fmtMoney(total) : '金額を確認してください');
+  };
+  for (const field of [amount, type, method, fee]) field?.addEventListener?.('input', update);
+  update();
+}
+
+async function transferFeePayload(account, date, amount, id = '') {
+  const root = document.getElementById('transferFeeFields');
+  if (!root || root.hidden) return {};
+  const method = document.getElementById('transferMethod').value || null;
+  const raw = document.getElementById('transferFeeAmount').value;
+  const feeAmount = method === 'bank_transfer' ? Number(raw) : 0;
+  if ((method === 'bank_transfer' && !/^\d+$/.test(raw)) || !Number.isSafeInteger(feeAmount) ||
+      feeAmount < 0 || !Number.isSafeInteger(feeAmount + amount)) throw Error('振込手数料を0以上の整数円で入力してください');
+  let acknowledgeFeeDuplicate = false;
+  if (feeAmount) {
+    const res = await gasApi('checkTransferFee', { account, date, feeAmount, id });
+    if (res.duplicate) {
+      acknowledgeFeeDuplicate = confirm('同日・同口座・同額の手数料候補があります。既存明細を確認済みで、別の手数料として追加しますか？');
+      if (!acknowledgeFeeDuplicate) throw Error('振込手数料の登録を中止しました');
+    }
+  }
+  return { method, feeAmount, acknowledgeFeeDuplicate };
+}
+
 /** 実績確定フォーム */
 function openConfirmForm(id) {
   const pending=APP.currentMonthData.find(t=>t.id===id);
@@ -985,6 +1036,7 @@ function openConfirmForm(id) {
           <input type="number" class="form-input" id="cf_actualAmount" placeholder="0" value="${t.plannedAmount||''}">
         </div>
       </div>
+      ${t.type==='出金' && t.source==='manual' ? transferFeeFields() : ''}
       <div class="form-group">
         <label class="form-label">確定状態</label>
         <select class="form-select" id="cf_status">
@@ -998,6 +1050,7 @@ function openConfirmForm(id) {
       <button class="btn btn-success flex-1" onclick="confirmTransaction('${id}')">確定する</button>
     </div>
   `);
+  bindTransferFee(document.getElementById('cf_actualAmount'));
 }
 
 async function saveTransaction(editId) {
@@ -1046,11 +1099,15 @@ async function confirmTransaction(id) {
   if (!t) return;
 
   try {
-    await gasPost('saveTransaction', { ...t, actualDate, actualAmount, status, updatedAt: new Date().toISOString() });
+    const field = document.getElementById('cf_actualAmount');
+    const requestId = field.dataset.transferRequestId ||= formRecordId();
+    const fee = await transferFeePayload(t.account, actualDate, actualAmount, id);
+    await gasPost('saveTransaction', { ...t, actualDate, actualAmount, status, ...fee,
+      ...('method' in fee ? { transferRequestId: requestId } : {}) });
     closeModal();
     showToast('実績を確定しました', 'success');
     await loadCashflowMonth(APP.currentMonth);
-  } catch(e) {}
+  } catch(e) { showToast(e.message, 'error'); }
 }
 
 async function cancelTransaction(id) {
@@ -1568,12 +1625,14 @@ function openPayableConfirm(id) {
         <label class="form-label">支払口座</label>
         <select class="form-select" id="pc_account">${accountOptions}</select>
       </div>
+      ${transferFeeFields()}
     </div>
     <div class="modal-footer">
       <button class="btn btn-outline flex-1" onclick="closeModal()">キャンセル</button>
       <button class="btn btn-danger flex-1" onclick="confirmPayable('${id}')">支払確定</button>
     </div>
   `);
+  bindTransferFee(document.getElementById('pc_amount'));
 }
 
 async function savePayable(editId) {
@@ -1594,14 +1653,16 @@ async function savePayable(editId) {
 
 async function confirmPayable(id) {
   try {
-    await gasPost('confirmPayable', {
-      id, paymentId: formRecordId(), date: document.getElementById('pc_date').value,
-      amount: Number(document.getElementById('pc_amount').value),
-      account: document.getElementById('pc_account').value
-    });
+    const field = document.getElementById('pc_amount');
+    const paymentId = field.dataset.paymentId ||= formRecordId();
+    const date = document.getElementById('pc_date').value;
+    const account = document.getElementById('pc_account').value;
+    const amount = Number(field.value);
+    const fee = await transferFeePayload(account, date, amount, 'pay_' + paymentId);
+    await gasPost('confirmPayable', { id, paymentId, date, account, amount, ...fee });
     closeModal(); showToast('実績を保存しました', 'success');
     await loadPayables(); APP.currentMonthData = [];
-  } catch (e) {}
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 async function deletePayable(id) {

@@ -87,7 +87,7 @@ test('long digest remains one message, precise total; integer overflow refuses s
 test('backup and restore preserve setting and dedupe receipt without schema change',async()=>{
  const b=setup();manual(b,'t');choose(b,['transaction:t']);const batch=b.notify.prepare();b.notify.acknowledge({day:batch.day,retryKey:batch.retryKey,requestId:'receipt'});
  const m=await createBackup({databasePath:b.file,backupDir:path.join(b.dir,'backup'),statusDir:path.join(b.dir,'status')});const dest=path.join(b.dir,'restored.sqlite');await restore(path.join(b.dir,'backup',m.id+'.manifest.json'),dest);const restored=openStore(dest);
- try{const n=createNotifications(restored,createLedger(restored),b.config);assert.equal(n.prepare().reason,'sent');assert.deepEqual(restored.all('cashflow_transactions'),b.store.all('cashflow_transactions'));assert.equal(restored.db.prepare('PRAGMA user_version').get().user_version,4);}finally{restored.close();}
+ try{const n=createNotifications(restored,createLedger(restored),b.config);assert.equal(n.prepare().reason,'sent');assert.deepEqual(restored.all('cashflow_transactions'),b.store.all('cashflow_transactions'));assert.equal(restored.db.prepare('PRAGMA user_version').get().user_version,5);}finally{restored.close();}
 });
 test('n8n template 10 JST, inactive, one push, expiry guard, 200/409 receipts and failure isolation',()=>{
  const w=require('../deployment/n8n-direct-debit.json');assert.equal(w.active,false);assert.equal(w.settings.timezone,'Asia/Tokyo');assert.equal(w.nodes[0].parameters.rule.interval[0].expression,'0 0 10 * * *');assert.equal(w.nodes.filter(n=>n.parameters.url==='https://api.line.me/v2/bot/message/push').length,1);

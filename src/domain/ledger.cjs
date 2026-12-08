@@ -7,6 +7,8 @@ const getAllRecords=name=>({data:repository.all(name)});
 const saveRecord=(name,data)=>repository.save(name,data);
 const deleteRecord=(name,id)=>repository.remove(name,id);
 // Business operations. No SpreadsheetApp calls; reusable with a VPS storage adapter.
+const fees = require('../transfer-fees.cjs').transferFeeService(repository);
+
 function findRecord(name, id) {
   return repository.find(name, id);
 }
@@ -85,10 +87,13 @@ function confirmDebt(kind, data) {
   const paymentId = 'pay_' + data.paymentId;
   const previous = getTransactionById(paymentId);
   const amount = requireMoney(data.amount, false);
+  const fee = fees.input(data, amount);
+  if (kind !== 'payable' && (fee.method || fee.feeAmount)) throw new Error('振込手数料は出金にのみ追加できます');
+  const storedFee = previous ? fees.get(paymentId) : null;
   if (!validDay(data.date) || data.date > getTodayKey()) throw new Error('実績日は今日以前の有効な日付にしてください');
   requireAccount(data.account);
   if (previous) {
-    if (previous.source !== kind + '_payment' || previous.sourceId !== debt.id || previous.actualDate !== data.date || Number(previous.actualAmount) !== amount || previous.account !== data.account) {
+    if (previous.source !== kind + '_payment' || previous.sourceId !== debt.id || previous.actualDate !== data.date || Number(previous.actualAmount) !== amount || previous.account !== data.account || storedFee.method !== fee.method || storedFee.feeAmount !== fee.feeAmount) {
       throw new Error('同じ決済IDで内容を変更して再送できません');
     }
     return { success: true, id: debt.id, duplicate: true };
@@ -102,6 +107,7 @@ function confirmDebt(kind, data) {
     account: data.account, plannedDate: null, plannedAmount: null,
     actualDate: data.date, actualAmount: amount, memo: debt.memo
   });
+  if (kind === 'payable') fees.sync(getTransactionById(paymentId), fee, data.acknowledgeFeeDuplicate);
   const updated = Object.assign({}, debt, { paidAmount: paid, status: paid === Number(debt.amount) ? config.done : config.partial });
   const result = saveRecord(config.sheet, updated);
   syncDebtSchedule(kind, updated);
@@ -109,6 +115,8 @@ function confirmDebt(kind, data) {
 }
 
 function saveManualTransaction(data) {
+  const operation = fees.request(data);
+  if (operation?.duplicate) return { success: true, id: data.id, duplicate: true };
   if(!getTransactionById(data.id) && data.source==='fixed_expense') {
     const match=/^fx_(.+)_(\d{4})(\d{2})$/.exec(data.id);
     const master=match && getFixedExpenseById(match[1]);
@@ -142,8 +150,16 @@ function saveManualTransaction(data) {
     if (hasActualResult(merged)) throw new Error('実績がある取引は取消・予定化できません');
     merged.actualDate = null; merged.actualAmount = null;
   }
+  const fee = fees.input(data, merged.actualAmount ?? 0);
+  const eligible = merged.status === '確定' && merged.type === '出金' && merged.source === 'manual';
+  if (!eligible && (fee.method || fee.feeAmount || operation)) throw new Error('通常出金の実績確定で振込手数料を入力してください');
   const result=saveRecord(SHEETS.TRANSACTIONS, merged);
-  if(merged.status==='確定')corrections.remember(getTransactionById(merged.id),previous?.status==='予定'?previous:null);
+  if (merged.status === '確定') {
+    const actual = getTransactionById(merged.id);
+    if (eligible) fees.sync(actual, fee, data.acknowledgeFeeDuplicate);
+    corrections.remember(actual, previous?.status === '予定' ? previous : null);
+    fees.remember(operation, actual.id);
+  }
   return result;
 }
 
@@ -611,6 +627,7 @@ function replenish() {
 }
 
 function get(action,params={}) {
+  if (action === 'checkTransferFee') return { duplicate: fees.possibleDuplicate(params.account, params.date, Number(params.feeAmount), params.id) };
   if(action==='getOverdue') return repository.readTransaction(()=>{
     const day=getTodayKey(),data=calendar.overdue(projectedTransactions(day.slice(0,7)),repository.all(SHEETS.ACCOUNTS).map(a=>a.id),day);
     const related=new Map();
@@ -650,7 +667,7 @@ function get(action,params={}) {
 const schedules=require('./schedules.cjs')(repository,{today,adjustDate:(day,rule)=>formatDateKey(adjustToBusinessDay(new Date(day+'T12:00:00'),rule))});
 const corrections=require('./corrections.cjs')(repository,{today,syncDebtSchedule});
 function resolveOverdue(b,actor){
-  const allowed=new Set(['action','id','requestId','operation','expectedUpdatedAt','expectedVersion','date','amount','actualPrincipal','actualInterest','settled','acknowledgeBaseline']);
+  const allowed=new Set(['action','id','requestId','operation','expectedUpdatedAt','expectedVersion','date','amount','actualPrincipal','actualInterest','settled','acknowledgeBaseline','method','feeAmount','acknowledgeFeeDuplicate']);
   if(Object.keys(b).some(k=>!allowed.has(k))||!/^[A-Za-z0-9_-]{1,160}$/.test(b.id||''))throw Error('入力項目を確認してください');
   for(const field of ['amount','actualPrincipal','actualInterest'])if(b[field]!=null&&(typeof b[field]!=='number'||!Number.isSafeInteger(b[field])||b[field]<0))throw Error('金額は0以上の整数円で入力してください');
   if(!/^[A-Za-z0-9_-]{1,80}$/.test(b.requestId||''))throw Error('操作IDが必要です');
@@ -659,6 +676,9 @@ function resolveOverdue(b,actor){
     const key='pending_request_'+b.requestId,prior=repository.setting(key);
     if(prior){const p=JSON.parse(prior);if(p.digest!==digest)throw Error('同じ再送IDで内容が異なります');return {...p.result,duplicate:true};}
     let t=projectedTransactions(getTodayKey().slice(0,7)).find(t=>t.id===b.id);
+    if (b.method !== undefined || b.feeAmount !== undefined) {
+      if (!t || t.type !== '出金' || !['payable','manual'].includes(t.source) || !['scheduled','actual'].includes(b.operation)) throw Error('この操作には振込手数料を追加できません');
+    }
     if(!t||!calendar.isOverdue(t,getTodayKey()))throw Error('対象は期限超過した未確定予定ではありません。再読込してください');
     assertVersion(t,b);
     if(!['scheduled','actual','reschedule','cancel'].includes(b.operation))throw Error('処理方法を明示的に選択してください');
@@ -685,10 +705,10 @@ function resolveOverdue(b,actor){
       if(!d||d.cfId!==t.id||d.dueDate!==t.plannedDate||Number(d.amount)-Number(d.paidAmount||0)!==Number(t.plannedAmount))throw Error('元データとの整合性を確認してください');
       if(b.operation==='cancel'){repository.saveSetting('pending_cancel_'+t.id,JSON.stringify({date:getTodayKey(),actor}));syncDebtSchedule(t.source,d);result={success:true};}
       else if(b.operation==='reschedule')result=saveDebt(t.source,{...d,expectedUpdatedAt:d.updatedAt,dueDate:date});
-      else result=confirmDebt(t.source,{id:d.id,expectedUpdatedAt:d.updatedAt,paymentId:b.requestId,date,amount:b.operation==='scheduled'?t.plannedAmount:b.amount,account:t.account});
+      else result=confirmDebt(t.source,{id:d.id,expectedUpdatedAt:d.updatedAt,paymentId:b.requestId,date,amount:b.operation==='scheduled'?t.plannedAmount:b.amount,account:t.account,method:b.method,feeAmount:b.feeAmount,acknowledgeFeeDuplicate:b.acknowledgeFeeDuplicate});
     }else if(['manual','fixed_expense'].includes(t.source)){
       if(b.operation==='reschedule')result=saveRecord(SHEETS.TRANSACTIONS,{...t,plannedDate:date});
-      else result=saveManualTransaction({...t,expectedUpdatedAt:t.updatedAt,status:b.operation==='cancel'?'取消':'確定',actualDate:b.operation==='cancel'?null:date,actualAmount:b.operation==='cancel'?null:b.operation==='scheduled'?t.plannedAmount:b.amount});
+      else result=saveManualTransaction({...t,expectedUpdatedAt:t.updatedAt,status:b.operation==='cancel'?'取消':'確定',actualDate:b.operation==='cancel'?null:date,actualAmount:b.operation==='cancel'?null:b.operation==='scheduled'?t.plannedAmount:b.amount,method:b.method,feeAmount:b.feeAmount,acknowledgeFeeDuplicate:b.acknowledgeFeeDuplicate});
     }else throw Error('この予定種別には対応していません');
     const historyKey='pending_history_'+t.id,history=JSON.parse(repository.setting(historyKey)||'[]');
     history.push({operation:b.operation,actor,at:new Date().toISOString(),before,after:getTransactionById(t.id)});

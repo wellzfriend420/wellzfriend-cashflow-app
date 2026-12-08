@@ -12,7 +12,7 @@ const ActualCorrections=(()=>{
  async function open(id){
   const d=await gasApi('getActualDetail',{id}),t=d.transaction;
   const source=d.origin?.kind==='migration'?`<details><summary>Excel移行元（変更できません）</summary><p>案件：${e(d.origin.migrationId)}<br>原本：${e(d.origin.sourceFile)}<br>${e(d.origin.sheet)}!${e(d.origin.cell)}</p><p style="overflow-wrap:anywhere">SHA256：${e(d.origin.fileHash)}</p><h4>移行時の内容</h4>${summary(d.origin.original,d.accounts)}</details>`:'';
-  modal(t.status==='確定'?'確定実績の詳細':'実績の履歴',summary(t,d.accounts)+breakdown(d)+source+`<h3>訂正・取消履歴</h3>${historyHtml(d)}`,
+  modal(t.status==='確定'?'確定実績の詳細':'実績の履歴',summary(t,d.accounts)+breakdown(d)+(d.transferFee?.feeAmount ? '<p>振込手数料 '+fmtMoney(d.transferFee.feeAmount)+' ／ 口座出金合計 '+fmtMoney(t.actualAmount+d.transferFee.feeAmount)+'</p>' : '')+source+`<h3>訂正・取消履歴</h3>${historyHtml(d)}`,
    (t.status==='確定'?'<button class="btn btn-primary" id="ac_edit">実績のまま訂正</button><button class="btn btn-danger" id="ac_cancel">実績を取消</button>'+(d.canReopen?'<button class="btn btn-outline" id="ac_reopen">元予定へ戻す</button>':''):'')+'<button class="btn btn-outline" onclick="closeModal()">閉じる</button>');
   if(t.status==='確定'){q('ac_edit').onclick=()=>form(d,'correctActual');q('ac_cancel').onclick=()=>form(d,'cancelActual');if(d.canReopen)q('ac_reopen').onclick=()=>form(d,'reopenActual');}
  }
@@ -20,9 +20,11 @@ const ActualCorrections=(()=>{
  function form(d,action,draft){
   const t=d.transaction,loan=d.occurrence?.kind==='loan',edit=action==='correctActual',v=draft||{...t,actualPrincipal:d.leg?.actualPrincipal,actualInterest:d.leg?.actualInterest};
   let body=edit?field('actualDate','実績日',v.actualDate,'date')+`<label class="form-label" for="ac_type">入金／出金</label><select class="form-select" id="ac_type" ${d.typeEditable?'':'disabled'}>${['入金','出金'].map(x=>`<option ${x===v.type?'selected':''}>${x}</option>`).join('')}</select><label class="form-label" for="ac_account">口座（口座番号まで確認してください）</label><select class="form-select" id="ac_account">${d.accounts.map(a=>`<option value="${e(a.id)}" ${a.id===v.account?'selected':''}>${e(account(a.id,d.accounts))}</option>`).join('')}</select>`:'';
+  const feeEligible = edit && ['manual','payable_payment'].includes(t.source);
   if(edit){
    if(loan)body+=(d.leg.component!=='interest'?field('actualPrincipal','実績元本',v.actualPrincipal,'number'):'')+(d.leg.component!=='principal'?field('actualInterest','実績利息',v.actualInterest,'number'):'')+'<p id="ac_total"></p>';
    else body+=field('actualAmount','実績金額',v.actualAmount,'number');
+   if(feeEligible)body+=transferFeeFields(draft?.method ?? d.transferFee?.method, draft?.feeAmount ?? d.transferFee?.feeAmount);
    body+=field('partner','取引先',v.partner||'')+field('description','摘要／内容',v.description||'')+`<label class="form-label" for="ac_memo">メモ</label><textarea class="form-textarea" id="ac_memo">${e(v.memo||'')}</textarea><p>確定実績として保存します。当初の予定と移行元情報は保持します。</p>`;
   }else body+=summary(t,d.accounts)+(action==='cancelActual'?'<p>この実績を残高計算から除外します。明細と変更前の内容は履歴として残ります。</p>':'<p>この実績を残高計算から除外し、保存された元の予定へ戻します。</p>');
   if(d.debt)body+='<p>元の売掛・買掛の決済済額も連動して更新します。取消・確定解除では未決済残額が増え、残額の予定が再表示されます。請求・債務自体の取消ではありません。</p>';
@@ -31,6 +33,7 @@ const ActualCorrections=(()=>{
   modal(labels[action],body,'<button class="btn btn-outline" id="ac_back">戻る</button><button class="btn btn-primary" id="ac_review">変更内容を確認</button>');
   const amount=id=>{const s=q(id).value;if(s===''||!/^\d+$/.test(s)||!Number.isSafeInteger(Number(s)))throw Error('金額は0以上の整数円を入力してください');return Number(s);};
   if(edit&&loan){const total=()=>{q('ac_total').textContent='引落合計：'+fmtMoney(Number(q('ac_actualPrincipal')?.value||0)+Number(q('ac_actualInterest')?.value||0));};if(d.leg.component!=='interest')q('ac_actualPrincipal').oninput=total;if(d.leg.component!=='principal')q('ac_actualInterest').oninput=total;total();}
+  if(feeEligible)bindTransferFee(q('ac_actualAmount'),q('ac_type'));
   q('ac_back').onclick=safe(()=>open(t.id));
   q('ac_review').onclick=safe(async()=>{
    const b={id:t.id,expectedUpdatedAt:t.updatedAt,reason:q('ac_reason').value,confirmed:true,acknowledgeBaseline:q('ac_basis').checked};
@@ -38,6 +41,7 @@ const ActualCorrections=(()=>{
    if(d.master)b.expectedParentVersion=d.master.version;if(d.debt)b.expectedParentVersion=d.debt.updatedAt;
    if(edit){for(const k of ['actualDate','type','account','partner','description','memo'])b[k]=q('ac_'+k).value;
     if(loan){b.actualPrincipal=d.leg.component==='interest'?0:amount('ac_actualPrincipal');b.actualInterest=d.leg.component==='principal'?0:amount('ac_actualInterest');b.actualAmount=b.actualPrincipal+b.actualInterest;}else b.actualAmount=amount('ac_actualAmount');
+    if(feeEligible)Object.assign(b,await transferFeePayload(b.account,b.actualDate,b.actualAmount,t.id));
    }
    review(d,action,b);
   });
